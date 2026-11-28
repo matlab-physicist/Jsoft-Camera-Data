@@ -1,0 +1,65 @@
+name: Build and publish NSW G-NAF
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tools/build_nsw_gnaf.py'
+      - '.github/workflows/publish-nsw.yml'
+      - 'DATA-LICENCE.md'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: nsw-gnaf-publish
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download official November 2026 G-NAF
+        run: curl --fail --location --retry 3 --output g-naf_nov26_allstates_gda2020_psv_120.zip 'https://data.gov.au/data/dataset/19432f89-dc3a-4ef3-b943-5326ef1dbecc/resource/0c9fa37c-c983-4956-887a-4c9192e669ac/download/g-naf_nov26_allstates_gda2020_psv_120.zip'
+      - name: Convert and validate NSW database
+        run: |
+          python3 tools/build_nsw_gnaf.py g-naf_nov26_allstates_gda2020_psv_120.zip nsw-gnaf.sqlite
+          python3 - <<'PY'
+          import sqlite3, zipfile
+          with sqlite3.connect("file:nsw-gnaf.sqlite?mode=ro", uri=True) as db:
+              assert db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+              assert db.execute("SELECT value FROM metadata WHERE key='schema'").fetchone()[0] == "jsoft-gnaf-v1"
+              assert db.execute("SELECT count(*) FROM addresses").fetchone()[0] == 4551367
+          with zipfile.ZipFile("nsw-gnaf-sqlite.zip", "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+              z.write("nsw-gnaf.sqlite", "nsw-gnaf.sqlite")
+          PY
+          sha256sum nsw-gnaf-sqlite.zip > nsw-gnaf-sqlite.zip.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: |
+            nsw-gnaf-sqlite.zip
+            nsw-gnaf-sqlite.zip.sha256
+          compression-level: 0
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+      - name: Publish public database release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum -c nsw-gnaf-sqlite.zip.sha256
+          tag=nsw-2026-11
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" nsw-gnaf-sqlite.zip nsw-gnaf-sqlite.zip.sha256 DATA-LICENCE.md --clobber
+          else
+            gh release create "$tag" nsw-gnaf-sqlite.zip nsw-gnaf-sqlite.zip.sha256 DATA-LICENCE.md --target "$GITHUB_SHA" --title "NSW G-NAF — November 2026" --notes-file DATA-LICENCE.md --latest
+          fi
