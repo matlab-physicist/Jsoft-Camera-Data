@@ -28,6 +28,9 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
+    # Draft release assets require repository push access; do not publish in this job.
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:

@@ -2,5 +2,6 @@
   "asset_id": 829041680,
   "expected_bytes": 626074262,
   "source": "NSW statewide Property GDA2020 export",
-  "publish": false
+  "publish": false,
+  "attempt": 2
 }
