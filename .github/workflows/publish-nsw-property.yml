@@ -1,0 +1,90 @@
+name: Build and publish NSW property boundaries
+on:
+  workflow_dispatch:
+    inputs:
+      dataset_url:
+        description: 'Official statewide Property layer bulk export URL (public URL only; use NSW_PROPERTY_EXPORT_URL secret for private link)'
+        required: false
+        type: string
+      layer:
+        description: 'Property layer name in exported GIS file'
+        default: 'Property'
+        type: string
+      publish:
+        description: 'Publish validated statewide archive to separate property release'
+        default: false
+        type: boolean
+permissions:
+  contents: read
+concurrency:
+  group: nsw-property-publish
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GDAL
+        run: sudo apt-get update && sudo apt-get install -y python3-gdal
+      - name: Download official export
+        env:
+          PUBLIC_URL: ${{ inputs.dataset_url }}
+          PRIVATE_URL: ${{ secrets.NSW_PROPERTY_EXPORT_URL }}
+        run: |
+          set -euo pipefail
+          url="${PRIVATE_URL:-$PUBLIC_URL}"
+          test -n "$url" || { echo 'A statewide NSW Property export URL is required'; exit 1; }
+          case "$url" in https://*) ;; *) echo 'HTTPS required'; exit 1;; esac
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' --output property-export.zip "$url"
+          mkdir export
+          unzip -q property-export.zip -d export
+      - name: Find exported GIS file
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t gdb < <(find export -type d -iname '*.gdb')
+          mapfile -t shp < <(find export -type f -iname '*property*.shp' ! -iname '*fragment*')
+          mapfile -t other < <(find export -type f \( -iname '*.gpkg' -o -iname '*.geojson' \))
+          if [[ ${#gdb[@]} = 1 ]]; then source="${gdb[0]}"
+          elif [[ ${#shp[@]} = 1 ]]; then source="${shp[0]}"
+          elif [[ ${#other[@]} = 1 ]]; then source="${other[0]}"
+          else echo 'Could not uniquely identify the Property export'; exit 1; fi
+          echo "SOURCE=$source" >> "$GITHUB_ENV"
+      - name: Convert and validate statewide properties
+        env:
+          LAYER: ${{ inputs.layer }}
+        run: |
+          /usr/bin/python3 tools/build_nsw_property.py "$SOURCE" nsw-property.sqlite --layer "$LAYER" --min-count 1000000
+          sha256sum -c nsw-property-sqlite.zip.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: property-release-files
+          path: |
+            nsw-property-sqlite.zip
+            nsw-property-sqlite.zip.sha256
+          compression-level: 0
+          if-no-files-found: error
+  publish:
+    if: inputs.publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: property-release-files
+      - name: Publish separate NSW property release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum -c nsw-property-sqlite.zip.sha256
+          tag=nsw-property-v1
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" nsw-property-sqlite.zip nsw-property-sqlite.zip.sha256 PROPERTY-DATA-LICENCE.md --clobber
+          else
+            gh release create "$tag" nsw-property-sqlite.zip nsw-property-sqlite.zip.sha256 PROPERTY-DATA-LICENCE.md --target "$GITHUB_SHA" --title "NSW property boundaries for JSoft Camera" --notes-file PROPERTY-DATA-LICENCE.md --latest=false
+          fi
