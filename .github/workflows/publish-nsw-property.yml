@@ -1,7 +1,14 @@
 name: Build and publish NSW property boundaries
 on:
+  push:
+    branches: [main]
+    paths: ['tools/property-build-request.json']
   workflow_dispatch:
     inputs:
+      raw_asset_id:
+        description: 'Optional authenticated draft release asset ID (takes precedence over URL)'
+        required: false
+        type: string
       dataset_url:
         description: 'Official statewide Property layer bulk export URL (public URL only; use NSW_PROPERTY_EXPORT_URL secret for private link)'
         required: false
@@ -31,12 +38,28 @@ jobs:
         env:
           PUBLIC_URL: ${{ inputs.dataset_url }}
           PRIVATE_URL: ${{ secrets.NSW_PROPERTY_EXPORT_URL }}
+          RAW_ASSET_ID: ${{ inputs.raw_asset_id }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          url="${PRIVATE_URL:-$PUBLIC_URL}"
-          test -n "$url" || { echo 'A statewide NSW Property export URL is required'; exit 1; }
-          case "$url" in https://*) ;; *) echo 'HTTPS required'; exit 1;; esac
-          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' --output property-export.zip "$url"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            RAW_ASSET_ID="$(jq -r .asset_id tools/property-build-request.json)"
+          fi
+          if [[ -n "$RAW_ASSET_ID" ]]; then
+            [[ "$RAW_ASSET_ID" =~ ^[0-9]+$ ]]
+            gh api "repos/$GH_REPO/releases/assets/$RAW_ASSET_ID" -H 'Accept: application/octet-stream' > property-export.zip
+            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+              test "$(stat -c%s property-export.zip)" = "$(jq -r .expected_bytes tools/property-build-request.json)"
+            fi
+          else
+            url="${PRIVATE_URL:-$PUBLIC_URL}"
+            test -n "$url" || { echo 'An export URL or release asset ID is required'; exit 1; }
+            case "$url" in https://*) ;; *) echo 'HTTPS required'; exit 1;; esac
+            curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' --output property-export.zip "$url"
+          fi
+          unzip -tq property-export.zip
+          unzip -Z1 property-export.zip | head -80 || true
           mkdir export
           unzip -q property-export.zip -d export
       - name: Find exported GIS file
@@ -55,7 +78,14 @@ jobs:
         env:
           LAYER: ${{ inputs.layer }}
         run: |
-          /usr/bin/python3 tools/build_nsw_property.py "$SOURCE" nsw-property.sqlite --layer "$LAYER" --min-count 1000000
+          /usr/bin/python3 tools/build_nsw_property.py "$SOURCE" nsw-property.sqlite --layer "${LAYER:-Property}" --min-count 1000000
+          /usr/bin/python3 - <<'PY'
+          import sqlite3
+          with sqlite3.connect("file:nsw-property.sqlite?mode=ro", uri=True) as db:
+              m=dict(db.execute("SELECT key,value FROM metadata"))
+              print(m)
+              assert int(m["features_seen"]) >= 4000000, "Expected statewide export, not a partial area"
+          PY
           sha256sum -c nsw-property-sqlite.zip.sha256
       - uses: actions/upload-artifact@v4
         with:
