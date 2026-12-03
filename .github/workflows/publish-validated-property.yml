@@ -1,0 +1,44 @@
+name: Publish validated NSW property database
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-validated-property.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: nsw-property-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: property-release-files
+          run-id: 47206799876
+          github-token: ${{ github.token }}
+      - name: Validate converted archive before publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum -c nsw-property-sqlite.zip.sha256
+          test "$(stat -c%s nsw-property-sqlite.zip)" = 403000190
+          unzip -tq nsw-property-sqlite.zip
+          test -f PROPERTY-DATA-LICENCE.md
+      - name: Publish only the converted archive, retaining G-NAF as latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=nsw-property-v1
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" nsw-property-sqlite.zip nsw-property-sqlite.zip.sha256 PROPERTY-DATA-LICENCE.md --clobber
+          else
+            gh release create "$tag" nsw-property-sqlite.zip nsw-property-sqlite.zip.sha256 PROPERTY-DATA-LICENCE.md --target "$GITHUB_SHA" --title "NSW property boundaries for JSoft Camera" --notes-file PROPERTY-DATA-LICENCE.md --latest=false
+          fi
